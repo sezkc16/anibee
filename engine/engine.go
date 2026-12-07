@@ -37,7 +37,7 @@ import (
 	"golang.org/x/time/rate"
 )
 
-const version = "anibee-engine/1.4.1 (anacrolix/torrent v1.64.0)"
+const version = "anibee-engine/1.4.2 (anacrolix/torrent v1.64.0)"
 
 // Version returns the engine version string.
 func Version() string { return version }
@@ -63,7 +63,8 @@ var headPriorityBytes int64 = 32 << 20 // var for tests
 // ~800-900 KB/s even on a healthy swarm; a wider window keeps
 // the swarm pulling at full rate far ahead of the playhead
 // (still inside the 160 MiB ahead-protection + 256 MiB RAM cap).
-const streamReadahead = 128 << 20
+// Var so seek tests can shrink it to phone proportions.
+var streamReadahead int64 = 128 << 20
 
 // Torrent modes (2.4.6). The mode decides the selected file's base
 // piece priority AND (2.4.9) its storage:
@@ -270,7 +271,7 @@ func newClientConfig(dataDir string) *torrent.ClientConfig {
 	// seek-back with nobody to re-download from.
 	cfg.DropMutuallyCompletePeers = false
 	cfg.DownloadRateLimiter = nil // unlimited
-	cfg.HTTPUserAgent = "anibee-engine/1.4.1"
+	cfg.HTTPUserAgent = "anibee-engine/1.4.2"
 	// Respect HTTP_PROXY/HTTPS_PROXY env for tracker announces and web
 	// seeds. Absent on iOS (direct connections there); present in dev/CI
 	// environments that only allow proxied egress.
@@ -624,7 +625,7 @@ func (s *server) activate(e *entry, req addRequest) error {
 			e.everPieces[piece] = true
 			e.mu.Unlock()
 		}
-		mem.setAnchorFunc(e.anchorTorrentOffset)
+		mem.setAnchorsFunc(e.anchorTorrentOffsets)
 		store = mem
 	}
 	spec.Storage = store
@@ -663,10 +664,38 @@ func (s *server) activate(e *entry, req addRequest) error {
 	return nil
 }
 
-// anchorTorrentOffset is the eviction anchor in torrent offsets:
-// the smallest recent /stream reader offset (a seek-back
-// connection protects its own window), or the file head when
-// nobody is reading (prefetch).
+// anchorTorrentOffsets is every live /stream reader's offset
+// in torrent offsets — the eviction anchors (2.4.11). Each
+// reader protects its own window: on a seek mpv opens a new
+// range connection at the target while the old connection is
+// still open, and anchoring eviction to only the smallest
+// offset left the seek target unprotected (eviction dropped
+// the pieces the seek was waiting for → zeros/corruption →
+// jump to ending or "Couldn't load episode"). No activity
+// expiry: a reader blocked waiting for seek pieces on a slow
+// swarm is exactly the one whose window must stay protected;
+// the handler removes the reader when its connection closes.
+// Nobody reading (prefetch / between connections) anchors at
+// the last reported offset (file head for prefetch).
+func (e *entry) anchorTorrentOffsets() []int64 {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if len(e.readers) == 0 {
+		return []int64{e.fileBegin + e.lastAnchor}
+	}
+	out := make([]int64, 0, len(e.readers))
+	for _, r := range e.readers {
+		out = append(out, e.fileBegin+r.offset)
+	}
+	return out
+}
+
+// anchorTorrentOffset is the smallest recent /stream reader
+// offset, for clearing explicit piece priorities behind the
+// playhead (a seek-back connection keeps its priorities).
+// Unlike eviction anchors this keeps the 30 s activity expiry:
+// a lingering old connection must not pin head priorities
+// forever.
 func (e *entry) anchorTorrentOffset() int64 {
 	e.mu.Lock()
 	defer e.mu.Unlock()

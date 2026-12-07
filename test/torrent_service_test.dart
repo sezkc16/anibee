@@ -654,6 +654,52 @@ void main() {
       );
     });
 
+    test('torrent load error recovers, never generic error (2.4.11)', () {
+      // Princess Mononoke video: healthy swarm (33 seeders,
+      // 14.7 MB/s), seek error reset position + dropped tracks.
+      // Reopen at last known position; do not show load error.
+      final TorrentProgress healthy = progress(
+        peers: 40,
+        seeders: 33,
+        speed: 14700000,
+      );
+      expect(
+        TorrentService.torrentErrorAction(healthy, recoveryAttempts: 0),
+        TorrentErrorAction.recover,
+      );
+      expect(
+        TorrentService.torrentErrorAction(healthy, recoveryAttempts: 2),
+        TorrentErrorAction.recover,
+      );
+      // Attempts exhausted on a healthy swarm: manual Retry.
+      expect(
+        TorrentService.torrentErrorAction(healthy, recoveryAttempts: 3),
+        TorrentErrorAction.showError,
+      );
+      // Dead swarm: reopen first (honest no-seeders buffering),
+      // switch torrents only after recoveries are exhausted.
+      expect(
+        TorrentService.torrentErrorAction(progress(), recoveryAttempts: 0),
+        TorrentErrorAction.recover,
+      );
+      expect(
+        TorrentService.torrentErrorAction(progress(), recoveryAttempts: 3),
+        TorrentErrorAction.switchTorrent,
+      );
+      // Complete file / no session: genuine load failure.
+      expect(
+        TorrentService.torrentErrorAction(
+          progress(fraction: 1, complete: true),
+          recoveryAttempts: 0,
+        ),
+        TorrentErrorAction.showError,
+      );
+      expect(
+        TorrentService.torrentErrorAction(null, recoveryAttempts: 0),
+        TorrentErrorAction.showError,
+      );
+    });
+
     test('percent label never runs backwards as RAM evicts (2.4.9)', () {
       final TorrentProgress p = progress(
         fraction: 0.1,

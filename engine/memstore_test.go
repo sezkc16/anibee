@@ -401,7 +401,7 @@ func TestMemStoreEvictionUnit(t *testing.T) {
 	s.numPieces = 64
 	s.setFileExtent(0, 16<<20)
 	anchor := int64(12 << 20)
-	s.setAnchorFunc(func() int64 { return anchor })
+	s.setAnchorsFunc(func() []int64 { return []int64{anchor} })
 
 	// Fill pieces 0..47 complete (12 MiB held, cap 4 MiB).
 	for i := 0; i < 48; i++ {
@@ -412,6 +412,11 @@ func TestMemStoreEvictionUnit(t *testing.T) {
 		if err := impl.MarkComplete(); err != nil {
 			t.Fatal(err)
 		}
+	}
+	// Age completions past the 2.4.11 completion grace — these
+	// are old window pieces, not a seek target being copied.
+	for _, p := range s.pieces {
+		p.lastWrite = time.Now().Add(-time.Minute)
 	}
 	if s.memoryBytes() != 12<<20 {
 		t.Fatalf("allocated %d, want 12 MiB", s.memoryBytes())

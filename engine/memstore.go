@@ -58,6 +58,13 @@ var (
 	// still inside them (container probing at start); after
 	// that they evict like any behind piece.
 	headProtectBytes int64 = 8 << 20
+	// A just-verified piece is never evicted for this long
+	// (2.4.11): the reader waiting on it must copy it out
+	// first. Evicting between completion and copy made the
+	// reader serve ZEROS for that range (memstore hole
+	// semantics) — corrupt bytes, demuxer resync to the tail
+	// (jump to ending) or a hard load error after a seek.
+	completeGrace = 5 * time.Second
 )
 
 // memCapForMode is the RAM cap for a memory-backed mode.
@@ -95,12 +102,18 @@ type memStore struct {
 	info        *metainfo.Info
 	infoHash    metainfo.Hash
 
-	// Selected-file extent in torrent offsets + playhead anchor
-	// (torrent offset), set by the entry once metadata lands.
-	// Until then fileEnd==0 and nothing is protected by range.
+	// Selected-file extent in torrent offsets + playhead
+	// anchors (torrent offsets), set by the entry once
+	// metadata lands. Until then fileEnd==0 and nothing is
+	// protected by range. EVERY live /stream reader anchors
+	// its own window (2.4.11): on a seek mpv opens a new
+	// range connection at the target while the old connection
+	// is still open, and the old single-anchor (smallest
+	// offset) left the seek target unprotected — eviction
+	// dropped exactly the pieces the seek was waiting for.
 	fileBegin int64
 	fileEnd   int64
-	anchor    func() int64
+	anchors   func() []int64
 
 	// onComplete records ever-downloaded pieces (entry-owned,
 	// must be cheap and never call into the client).
@@ -169,9 +182,9 @@ func (s *memStore) setFileExtent(begin, end int64) {
 	s.mu.Unlock()
 }
 
-func (s *memStore) setAnchorFunc(f func() int64) {
+func (s *memStore) setAnchorsFunc(f func() []int64) {
 	s.mu.Lock()
-	s.anchor = f
+	s.anchors = f
 	s.mu.Unlock()
 }
 
@@ -305,16 +318,27 @@ func (s *memStore) evictToCap(force bool) {
 	}
 }
 
-// pickVictimLocked chooses the next piece to drop: complete
-// pieces first (incomplete buffers only under force — dropping
-// one loses chunks the client thinks it has; the piece then
-// fails its hash and re-downloads whole, correct but wasteful).
-// Among candidates: farthest behind the playhead first, then
-// farthest ahead beyond the window, then least recently used.
+// pickVictimLocked chooses the next piece to drop. A piece
+// inside ANY live reader's window [anchor-keepBehind,
+// anchor+aheadWindow] (or head/tail) is protected; everything
+// outside all windows is evictable, complete or not — an
+// incomplete buffer outside every window is dead weight
+// (readahead overshoot from a closed/seeked-away reader), and
+// keeping it while dropping complete pieces was the 2.4.11
+// seek bug amplifier: RAM filled with partials, so eviction
+// could only take the complete pieces a seek was waiting for.
+// Dropping an incomplete piece loses chunks the client thinks
+// it has; the piece fails its hash and re-downloads whole if
+// it is ever needed again — correct, and bounded to ranges no
+// reader is waiting on. Among candidates: farthest behind all
+// windows first, then farthest ahead, then the gap between
+// windows (LRU); incomplete before complete within a class.
 func (s *memStore) pickVictimLocked(force bool) int {
-	anchor := s.fileBegin
-	if s.anchor != nil {
-		anchor = s.anchor()
+	anchors := []int64{s.fileBegin}
+	if s.anchors != nil {
+		if got := s.anchors(); len(got) > 0 {
+			anchors = got
+		}
 	}
 	now := time.Now()
 	best := -1
@@ -323,44 +347,78 @@ func (s *memStore) pickVictimLocked(force bool) int {
 		if p.data == nil {
 			continue
 		}
-		if !p.complete && !force {
-			continue
-		}
 		pieceBegin := int64(index) * s.pieceLength
 		pieceEnd := pieceBegin + int64(len(p.data))
 		recent := now.Sub(p.lastRead) < 5*time.Second
 		if recent && !force {
 			continue
 		}
-		if s.protectedLocked(pieceBegin, pieceEnd, anchor) {
+		// Completion grace (2.4.11): never drop a piece the
+		// waiting reader has not copied yet.
+		if p.complete && !force && now.Sub(p.lastWrite) < completeGrace {
+			continue
+		}
+		if s.protectedLocked(pieceBegin, pieceEnd, anchors) {
 			if !force {
 				continue
 			}
-			// Force (memory pressure): keep only the playhead
+			// Force (memory pressure): keep only each reader's
 			// neighbourhood — the piece being copied right now
 			// and the next stretch. Everything else, including
 			// recently-read behind pieces, goes; the reader
 			// re-downloads (buffering) rather than corrupting.
 			keepAhead := min(int64(16<<20), s.capBytes/2)
-			if pieceEnd > anchor-(1<<20) && pieceBegin < anchor+keepAhead {
+			keep := false
+			for _, anchor := range anchors {
+				if pieceEnd > anchor-(1<<20) && pieceBegin < anchor+keepAhead {
+					keep = true
+					break
+				}
+			}
+			if keep {
 				continue
+			}
+		}
+		// Distance outside the nearest reader window.
+		behind := true  // behind every window
+		ahead := true   // ahead of every window
+		var dist int64  // bytes outside the nearest window edge
+		first := true
+		for _, anchor := range anchors {
+			winBegin := anchor - keepBehindBytes
+			winEnd := anchor + aheadWindowBytes
+			if pieceEnd > winBegin {
+				behind = false
+			}
+			if pieceBegin < winEnd {
+				ahead = false
+			}
+			var d int64
+			switch {
+			case pieceEnd <= winBegin:
+				d = winBegin - pieceEnd
+			case pieceBegin >= winEnd:
+				d = pieceBegin - winEnd
+			default:
+				d = 0
+			}
+			if first || d < dist {
+				dist = d
+				first = false
 			}
 		}
 		var score float64
 		switch {
-		case pieceEnd <= anchor-keepBehindBytes:
-			// Behind the kept window: farther behind evicts first.
-			score = 2e18 + float64(anchor-pieceEnd)
-		case pieceBegin >= anchor+aheadWindowBytes:
-			// Ahead beyond the window.
-			score = 1e18 + float64(pieceBegin-anchor)
+		case behind:
+			score = 2e18 + float64(dist)
+		case ahead:
+			score = 1e18 + float64(dist)
 		default:
-			// Inside the window (only reachable under force, or
-			// unprotected head/tail edges): LRU.
+			// Between windows / unprotected head-tail edges: LRU.
 			score = float64(now.Sub(p.lastRead).Seconds())
 		}
 		if !p.complete {
-			score -= 3e18 // incomplete last
+			score += 4e17 // dead partials before complete pieces
 		}
 		if best < 0 || score > bestScore {
 			best, bestScore = index, score
@@ -369,13 +427,15 @@ func (s *memStore) pickVictimLocked(force bool) int {
 	return best
 }
 
-// protectedLocked reports whether a piece range is inside the
-// kept window: [anchor-keepBehind, anchor+aheadWindow], the
-// file tail (moov/cues, 2 pieces), or the file head while the
-// playhead is still near the start.
-func (s *memStore) protectedLocked(pieceBegin, pieceEnd, anchor int64) bool {
-	if pieceEnd > anchor-keepBehindBytes && pieceBegin < anchor+aheadWindowBytes {
-		return true
+// protectedLocked reports whether a piece range is inside any
+// reader's kept window [anchor-keepBehind, anchor+aheadWindow],
+// the file tail (moov/cues, 2 pieces), or the file head while
+// a playhead is still near the start.
+func (s *memStore) protectedLocked(pieceBegin, pieceEnd int64, anchors []int64) bool {
+	for _, anchor := range anchors {
+		if pieceEnd > anchor-keepBehindBytes && pieceBegin < anchor+aheadWindowBytes {
+			return true
+		}
 	}
 	if s.fileEnd > 0 {
 		tailBegin := s.fileEnd - 2*s.pieceLength
@@ -383,8 +443,10 @@ func (s *memStore) protectedLocked(pieceBegin, pieceEnd, anchor int64) bool {
 			return true
 		}
 		headEnd := s.fileBegin + headProtectBytes
-		if anchor < headEnd && pieceBegin < headEnd && pieceEnd > s.fileBegin {
-			return true
+		for _, anchor := range anchors {
+			if anchor < headEnd && pieceBegin < headEnd && pieceEnd > s.fileBegin {
+				return true
+			}
 		}
 	}
 	return false

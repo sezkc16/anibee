@@ -251,6 +251,16 @@ class _FullPlayerScreenState extends State<FullPlayerScreen>
   bool _torrentSwitchInFlight = false;
   bool _switchingTorrent = false;
 
+  /// 2.4.11 torrent seek-error recovery: last position playback
+  /// demonstrably reached (a seek error resets mpv to 00:00 and
+  /// drops the track list — the video repro), how many
+  /// auto-recoveries this stream has burned, and the position
+  /// the current recovery must pass before the counter resets.
+  Duration _lastKnownPosition = Duration.zero;
+  int _torrentRecoveryAttempts = 0;
+  Duration? _recoveryTargetPosition;
+  bool _torrentRecovering = false;
+
   /// 0.2.27: set when the app is backgrounded (pause +
   /// background is the phone-proven repro for the mid-playback
   /// "Couldn't load episode": the signed URLs / mpv connection
@@ -644,6 +654,11 @@ class _FullPlayerScreenState extends State<FullPlayerScreen>
       const Duration(seconds: 5),
       (_) => _checkTorrentStall(),
     );
+    // 2.4.11: a load error during torrent playback recovers by
+    // reopening the stream at the last known position instead
+    // of greeting him with "Couldn't load episode" on a
+    // healthy swarm (see _onTrailerErrorChanged).
+    widget.trailer.addListener(_onTrailerErrorChanged);
     _scheduleHide();
     // 0.2.4: real AniSkip data for the first episode (best-effort,
     // silent — no data simply means no Skip button).
@@ -657,6 +672,7 @@ class _FullPlayerScreenState extends State<FullPlayerScreen>
     _durationSub?.cancel();
     _completedSub?.cancel();
     _torrentWatchdogTimer?.cancel();
+    widget.trailer.removeListener(_onTrailerErrorChanged);
     _castConnectionSub?.cancel();
     _castMediaSub?.cancel();
     _hideTimer?.cancel();
@@ -695,6 +711,20 @@ class _FullPlayerScreenState extends State<FullPlayerScreen>
 
   void _onPosition(Duration position) {
     final Duration duration = _player.state.duration;
+    // 2.4.11: remember where playback actually is. A torrent
+    // seek error resets mpv to 00:00; the zero tick must not
+    // overwrite the recovery target. Once a recovery plays
+    // past its target, the attempt counter resets — the next
+    // unrelated error gets a fresh budget.
+    if (position > Duration.zero) {
+      _lastKnownPosition = position;
+      final Duration? target = _recoveryTargetPosition;
+      if (target != null &&
+          position > target + const Duration(seconds: 5)) {
+        _recoveryTargetPosition = null;
+        _torrentRecoveryAttempts = 0;
+      }
+    }
     if (!_resumeApplied && duration.inSeconds > 20) {
       _resumeApplied = true;
       final double? saved = _store.resumePositionFor(
@@ -1528,6 +1558,10 @@ class _FullPlayerScreenState extends State<FullPlayerScreen>
       _autoplayTimer?.cancel();
       _autoplayTimer = null;
       _completedPushEpisode = null;
+      // 2.4.11: new episode, fresh torrent-error recovery budget.
+      _torrentRecoveryAttempts = 0;
+      _recoveryTargetPosition = null;
+      _lastKnownPosition = Duration.zero;
       _resumeApplied = true; // resume handled inline below
       // 0.2.28: drop any stale open-time resume target — the
       // inline seek below owns the new episode's position.
@@ -1650,6 +1684,69 @@ class _FullPlayerScreenState extends State<FullPlayerScreen>
     }
   }
 
+  /// 2.4.11: mpv surfaced a load error. During torrent
+  /// playback that is not a dead episode — the swarm is
+  /// usually healthy and the loopback stream just needs
+  /// reopening at the last known position (user video:
+  /// repeated +10 s seeks → position 00:00, tracks gone,
+  /// "Couldn't load episode" at 14.7 MB/s with 33 seeders).
+  /// Recover/switch/show-error is decided purely by
+  /// [TorrentService.torrentErrorAction]; a dead swarm
+  /// reopens into the honest no-seeders buffering state and
+  /// the 45 s watchdog switches torrents, never the generic
+  /// load error while seeders exist.
+  void _onTrailerErrorChanged() {
+    if (!mounted || _casting || _torrentRecovering) return;
+    if (widget.trailer.loadError == null) return;
+    final ResolvedStream? stream = _currentStream;
+    if (stream == null || !stream.isTorrent) return;
+    if (_torrentSwitchInFlight) return;
+    switch (TorrentService.torrentErrorAction(
+      _torrentProgress(),
+      recoveryAttempts: _torrentRecoveryAttempts,
+    )) {
+      case TorrentErrorAction.recover:
+        unawaited(_recoverTorrentStream(stream));
+      case TorrentErrorAction.switchTorrent:
+        unawaited(_switchTorrentAfterStall());
+      case TorrentErrorAction.showError:
+        break;
+    }
+  }
+
+  /// Reopen the same torrent stream at the last known
+  /// position. Buffering overlay (seeders/speed or no-seeders)
+  /// covers the wait; attempts are bounded by
+  /// [TorrentService.torrentErrorAction] and reset once
+  /// playback passes the recovery target.
+  Future<void> _recoverTorrentStream(ResolvedStream stream) async {
+    if (_torrentRecovering || !mounted) return;
+    _torrentRecovering = true;
+    _torrentRecoveryAttempts++;
+    _recoveryTargetPosition = _lastKnownPosition;
+    _bufferingSince = null;
+    setState(() {
+      _reconnecting = true;
+      _resolving = true;
+    });
+    try {
+      await _loadStream(stream);
+      if (!mounted) return;
+      if (_lastKnownPosition > const Duration(seconds: 5)) {
+        unawaited(_player.seek(_lastKnownPosition));
+      }
+      unawaited(_player.play());
+    } finally {
+      _torrentRecovering = false;
+      if (mounted) {
+        setState(() {
+          _reconnecting = false;
+          _resolving = false;
+        });
+      }
+    }
+  }
+
   /// Switch the current episode to another torrent (excluding
   /// the dead one), preserving position. No candidate = keep
   /// waiting on the current swarm with the no-seeders state up;
@@ -1662,7 +1759,11 @@ class _FullPlayerScreenState extends State<FullPlayerScreen>
     if (widget.onTorrentStalled == null) return;
     _torrentSwitchInFlight = true;
     _bufferingSince = null;
-    final Duration resumeAt = _player.state.position;
+    // 2.4.11: after a seek error mpv's position is reset to
+    // 00:00 — resume from the last known position instead.
+    final Duration resumeAt = _player.state.position > _lastKnownPosition
+        ? _player.state.position
+        : _lastKnownPosition;
     setState(() {
       _switchingTorrent = true;
       _resolving = true;

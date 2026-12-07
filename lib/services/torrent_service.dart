@@ -171,6 +171,10 @@ class TorrentDownloadMeta {
 /// by [TorrentService]; at most one session runs at a time —
 /// starting another torrent stops this one (partial files stay,
 /// resumable).
+/// Player response to a load error during torrent playback
+/// (2.4.11, see [TorrentService.torrentErrorAction]).
+enum TorrentErrorAction { recover, switchTorrent, showError }
+
 class TorrentSession {
   TorrentSession({
     required this.result,
@@ -519,6 +523,33 @@ class TorrentService {
     return progress != null &&
         !progress.complete &&
         progress.everFraction < 0.99;
+  }
+
+  /// What the player does when mpv surfaces a load error during
+  /// torrent playback (2.4.11). User video (2.4.10, Princess
+  /// Mononoke, 168 seeders, 14.7 MB/s): repeated +10 s seeks,
+  /// then position reset to 00:00, audio tracks gone, and the
+  /// generic "Couldn't load episode" — while the swarm was
+  /// perfectly healthy. A torrent stream error is almost never
+  /// a dead episode: reopen the same loopback stream at the
+  /// last known position and buffer honestly (seeders/speed,
+  /// or "No seeders — waiting for peers…"). Only a complete
+  /// file / missing session is a genuine load failure, and
+  /// only after repeated failed recoveries on a dead swarm
+  /// does the player switch torrents instead of reopening.
+  static TorrentErrorAction torrentErrorAction(
+    TorrentProgress? progress, {
+    required int recoveryAttempts,
+  }) {
+    if (progress == null || progress.complete) {
+      return TorrentErrorAction.showError;
+    }
+    if (recoveryAttempts < 3) return TorrentErrorAction.recover;
+    if (progress.seedersConnected == 0 &&
+        progress.speedBytesPerSec <= 0) {
+      return TorrentErrorAction.switchTorrent;
+    }
+    return TorrentErrorAction.showError;
   }
 
   /// Player buffering label for a torrent stream (2.4.6, user:

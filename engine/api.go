@@ -5,9 +5,11 @@ import (
 
 	"fmt"
 	"github.com/anacrolix/torrent"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -619,17 +621,24 @@ func (s *server) handleStream(w http.ResponseWriter, r *http.Request) {
 	reader.SetReadahead(streamReadahead)
 	reader.SetContext(r.Context())
 
-	// Track this connection's read offset as the RAM eviction
-	// anchor (2.4.9): pieces behind it (minus keep-behind) are
-	// dropped; a seek-back range request registers its own
-	// offset, protecting its window while it re-downloads.
+	// Track this connection's read offset as a RAM eviction
+	// anchor (2.4.9; multi-anchor 2.4.11): pieces behind it
+	// (minus keep-behind) are dropped; a seek range request
+	// registers its own offset, protecting its window while
+	// it downloads — even while the pre-seek connection is
+	// still open. Register at the Range start immediately,
+	// before ServeContent's seeks, so the seek window is
+	// protected from the first maintenance tick.
 	e.mu.Lock()
 	if e.readers == nil {
 		e.readers = make(map[int64]*streamReaderState)
 	}
 	e.nextReaderID++
 	readerID := e.nextReaderID
-	e.readers[readerID] = &streamReaderState{lastActive: time.Now()}
+	e.readers[readerID] = &streamReaderState{
+		offset:     rangeStartOffset(r.Header.Get("Range")),
+		lastActive: time.Now(),
+	}
 	e.mu.Unlock()
 	defer func() {
 		e.mu.Lock()
@@ -679,7 +688,32 @@ func (tr *trackedReader) Seek(off int64, whence int) (int64, error) {
 	pos, err := tr.Reader.Seek(off, whence)
 	if err == nil {
 		tr.pos = pos
-		tr.report()
+		// ServeContent probes the size with Seek(0, SeekEnd)
+		// before seeking to the range start — that probe is
+		// not the playhead and must not move the eviction
+		// anchor to the file end (2.4.11: an eviction tick
+		// landing there made the whole window evictable).
+		if whence != io.SeekEnd {
+			tr.report()
+		}
 	}
 	return pos, err
+}
+
+// rangeStartOffset parses the start byte of a single-range
+// "bytes=N-" / "bytes=N-M" header for reader registration.
+// Suffix ranges ("bytes=-N", tail probes) and unparseable
+// headers register at 0; the first real seek/read reports the
+// true offset moments later.
+func rangeStartOffset(header string) int64 {
+	rest, ok := strings.CutPrefix(header, "bytes=")
+	if !ok {
+		return 0
+	}
+	start, _, _ := strings.Cut(rest, "-")
+	n, err := strconv.ParseInt(strings.TrimSpace(start), 10, 64)
+	if err != nil || n < 0 {
+		return 0
+	}
+	return n
 }
